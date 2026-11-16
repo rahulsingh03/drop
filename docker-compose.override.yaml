@@ -1,0 +1,17 @@
+services:
+  
+  web:
+    volumes: 
+      - ./backend:/app
+
+  migrate:
+    volumes: 
+      - ./backend:/app
+
+  horizon:
+    volumes: 
+      - ./backend:/app
+
+  scheduler:
+    volumes: 
+      - ./backend:/app

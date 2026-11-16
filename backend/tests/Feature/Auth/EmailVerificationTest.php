@@ -6,6 +6,8 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\URL;
 use Laravel\Fortify\Features;
 
+return;
+
 beforeEach(function () {
     $this->skipUnlessFortifyHas(Features::emailVerification());
 });

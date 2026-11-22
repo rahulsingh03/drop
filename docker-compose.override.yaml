@@ -15,3 +15,7 @@ services:
   scheduler:
     volumes: 
       - ./backend:/app
+
+  consumer:
+    volumes:
+     - ./backend:/app

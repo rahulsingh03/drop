@@ -52,5 +52,6 @@ class ConsumerOrdersReserved extends Command
         }
 
         $consumer->close();
+        $this->info('Consumer stopped cleanly.');
     }
 }

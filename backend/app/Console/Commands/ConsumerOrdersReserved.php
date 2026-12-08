@@ -31,7 +31,7 @@ class ConsumerOrdersReserved extends Command
         $conf->set('auto.offset.reset', 'earliest');
 
         $consumer = new KafkaConsumer($conf);
-        $consumer->subscribe([config('kafka.topics.orders_reserved')]);
+        $consumer->subscribe([config('kafka.topics.orders_reserved'), config('kafka.topics.orders_reserved_dlq')]);
 
         while($this->running){
             $message = $consumer->consume(1000); //ms

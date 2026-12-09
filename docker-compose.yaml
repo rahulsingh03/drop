@@ -167,6 +167,21 @@ services:
     healthcheck:
       disable: true
 
+  relay:
+    command: ["php", "artisan", "outbox:relay", "1"]
+    <<: *app
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      disable: true
+
 volumes:
   mysql_data:
   redis_data:

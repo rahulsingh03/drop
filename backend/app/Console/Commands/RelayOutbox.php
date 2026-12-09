@@ -13,9 +13,7 @@ use Illuminate\Console\Attributes\Description;
 class RelayOutbox extends Command
 {
     private bool $running = true;
-    /**
-     * Execute the console command.
-     */
+ 
     public function handle()
     {
         $stream = "drop:{{$this->argument('drop')}}:outbox";

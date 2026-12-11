@@ -42,7 +42,16 @@ class KafkaProducer
     public function publish(string $topic, string $key, array $payload): void
     {
         $this->failed = [];
-        $this->producer->newTopic($topic)->produce(RD_KAFKA_PARTITION_UA, 0, json_encode($payload), $key);
+
+        try {
+            $this->producer->newTopic($topic)->produce(RD_KAFKA_PARTITION_UA, 0, json_encode($payload, JSON_THROW_ON_ERROR), $key);
+        }
+        catch(\RdKafka\Exception $e) {
+            throw new RuntimeException("Produce rejected for key '{$key}': {$e->getMessage()}", $e->getCode());
+        } catch (\JsonException $e) {
+            throw new RuntimeException("JSON encode failed for key '{$key}': {$e->getMessage()}", $e->getCode());
+        }
+
         $result = $this->producer->flush(10000); // producer puts message on an in-memory queue, flush() blocks until queue is empty or for at most 10s
 
         if($result !== RD_KAFKA_RESP_ERR_NO_ERROR) {
@@ -51,7 +60,7 @@ class KafkaProducer
 
         if($this->failed) {
             $m = $this->failed[0];
-            throw new RuntimeException("Delivery failed for key '{$m?->key}': {$m?->errstr()}");
+            throw new RuntimeException("Delivery failed for key '{$m->key}': {$m->errstr()}", $m->err);
         }
     }
 }

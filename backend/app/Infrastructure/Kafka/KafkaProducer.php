@@ -58,6 +58,13 @@ class KafkaProducer
         $result = $this->producer->flush(10000); // producer puts message on an in-memory queue, flush() blocks until queue is empty or for at most 10s
 
         if($result !== RD_KAFKA_RESP_ERR_NO_ERROR) {
+            /* 
+                remove the internal queue messages(after flush exceeds 10s, on second 2nd attempt
+                it executes message from previous publish() also, throwing misleading exception if old message fails and current passes)
+                hence, throwing duplicate message to broker on 3rd attempt.
+            */
+            $this->producer->purge( RD_KAFKA_PURGE_F_QUEUE | RD_KAFKA_PURGE_F_INFLIGHT );
+            $this->producer->flush(1000);
             throw new KafkaPublishException('Flush did not finish: ' . rd_kafka_err2str($result), $result, false);
         }
 

@@ -7,15 +7,15 @@ use Illuminate\Support\Facades\Redis;
 use App\Infrastructure\Kafka\KafkaProducer;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Attributes\Description;
+use App\Infrastructure\Kafka\KafkaPublishException;
 
 #[Signature('outbox:relay {drop}')]
 #[Description('This command act as a relay that reads Redis Outbox and send message to publish message to Kafka')]
 class RelayOutbox extends Command
 {
     private bool $running = true;
+    private KafkaProducer $producer;
 
-    private const PERMANENT_ERRORS = [RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE, RD_KAFKA_RESP_ERR_INVALID_MSG, JSON_THROW_ON_ERROR];
- 
     public function handle()
     {
         $stream = "drop:{{$this->argument('drop')}}:outbox";
@@ -27,9 +27,9 @@ class RelayOutbox extends Command
             $this->running = false;
         });
 
-        $readFrom = '0';  // '0' or any specific ID means entries already delivered to relay's consumer but not yet ACKed.
-        $topic    = config('kafka.topics.orders_reserved');
-        $producer = app(KafkaProducer::class);
+        $readFrom       = '0';  // '0' or any specific ID means entries already delivered to relay's consumer but not yet ACKed.
+        $topic          = config('kafka.topics.orders_reserved');
+        $this->producer = app(KafkaProducer::class);
 
         while ($this->running) {
             $batch = Redis::xreadgroup('relay', 'relay-1', [$stream => $readFrom], 100, 1000);
@@ -60,30 +60,39 @@ class RelayOutbox extends Command
             // Process entries
             foreach ($entries as $id => $fields) {
                 try{
-                    if( !array_key_exists('reservation_id', $fields) ) {
-                        $this->deadLetter($stream, $id, $fields, 'Missing reservation id');
-                        $deadLettered[] = $id;
-                        continue;
+                    if( !isset($fields['reservation_id']) ) {
+                        if($this->tryDeadLetter($stream, $id, $fields, 'Missing reservation id', 0)){
+                            $deadLettered[] = $id;
+                            continue;
+                        }
+                        break;
                     }
 
-                    $producer->publish($topic, $fields['reservation_id'], $fields);
+                    $this->producer->publish($topic, $fields['reservation_id'], $fields);
                     $published[] = $id;
                 } 
-                catch (\Throwable $th){
-                    if(in_array($th->getCode(), self::PERMANENT_ERRORS, true)){
-                        $this->deadLetter($stream, $id, $fields, $th->getMessage());
-                        $deadLettered[] = $id;
-                        continue;
+                catch (KafkaPublishException $th){
+                    if($th->permanent){
+                        try{
+                            $unencodable = $th->getPrevious() instanceof \JsonException;
+                            $this->deadLetter($stream, $id, $fields, $th->getMessage(), $th->getCode(), $unencodable);
+                            $deadLettered[] = $id;
+                            continue;
+                        }
+                        catch (KafkaPublishException $dlqTh){
+                            $this->error("DLQ failed for {$id}: (cause: {$th->getMessage()}) {$dlqTh->getMessage()}");
+                            break;
+                        }
                     }
+                    
                     $this->error("Publish failed for {$id}: {$th->getMessage()}");
                     break;                            
                 }
             }
 
             // Acknowledge the message
-            if($published){
-                Redis::xack($stream, 'relay', $published);            
-            }
+            $done = [...$published, ...$deadLettered];
+            if($done){  Redis::xack($stream, 'relay', $done); }
 
             if(count($published) + count($deadLettered) < count($entries)){
                 $readFrom = '0';                        //retry with un-acked entries next round
@@ -94,11 +103,37 @@ class RelayOutbox extends Command
         $this->info("Relay stopped cleanly");
     }
 
-    private function deadLetter(string $stream, string $id, array $fields, string $reason): void{
+    //to quit early when no Id is availble
+    //prevent false exception message (publish failed instead dlq failed)
+    private function tryDeadLetter(string $stream, string $id, array $fields, string $reason, int $code, bool $unencodable = false): bool{
+        try{
+            $this->deadLetter($stream, $id, $fields, $reason, $code, $unencodable);
+            return true;
+        } catch (KafkaPublishException $e){
+            return false;
+        }
+    }
 
-        $key = "drop:{{$this->argument('drop')}}:outbox:dlq";
-        Redis::xadd($key, '*', [...$fields, 'outbox_id' => $id, 'reason' => $reason, 'failed_at' => (string) time() ]);
-        Redis::xack($stream, 'relay', [$id]);
-        $this->warn("Dead-lettered {$id}: {$reason}");
+    private function deadLetter(string $stream, string $outboxId, array $fields, string $reason, int $code, bool $unencodable): void{
+
+        $dlqTopic  = config('kafka.topics.orders_reserved_dlq');
+        $oversized = $code === RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE;
+
+        $this->producer->publish(
+            $dlqTopic, 
+            $fields['reservation_id'] ?? $outboxId, 
+            [
+                'source' => 'relay',
+                'outbox_id' => $outboxId,
+                'outbox_stream' => $stream,
+                'reason' => $reason,
+                'error_code' => $code,
+                'failed_at' => time(), 
+                'payload' => ($oversized || $unencodable) ? null : $fields, 
+                'payload_bytes' => array_sum(array_map('strlen', $fields))
+            ]
+        );
+
+        $this->warn("Dead-lettered {$outboxId}: {$reason}");
     }
 }

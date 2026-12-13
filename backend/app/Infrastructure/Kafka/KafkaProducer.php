@@ -4,13 +4,15 @@ namespace App\Infrastructure\Kafka;
 
 use RdKafka\Conf;
 use RdKafka\Producer;
-use RuntimeException;
+use App\Infrastructure\Kafka\KafkaPublishException;
 
 class KafkaProducer
 {
     private Producer $producer;
 
     private array $failed = [];
+
+    private const PERMANENT_ERRORS = [RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE, RD_KAFKA_RESP_ERR_INVALID_MSG];
 
     public function __construct()
     {
@@ -47,20 +49,21 @@ class KafkaProducer
             $this->producer->newTopic($topic)->produce(RD_KAFKA_PARTITION_UA, 0, json_encode($payload, JSON_THROW_ON_ERROR), $key);
         }
         catch(\RdKafka\Exception $e) {
-            throw new RuntimeException("Produce rejected for key '{$key}': {$e->getMessage()}", $e->getCode());
-        } catch (\JsonException $e) {
-            throw new RuntimeException("JSON encode failed for key '{$key}': {$e->getMessage()}", $e->getCode());
+            throw new KafkaPublishException("Produce rejected for key '{$key}': {$e->getMessage()}", $e->getCode(), in_array($e->getCode(), self::PERMANENT_ERRORS), $e);
+        } 
+        catch (\JsonException $e) {
+            throw new KafkaPublishException("JSON encode failed for key '{$key}': {$e->getMessage()}", $e->getCode(), true, $e);
         }
 
         $result = $this->producer->flush(10000); // producer puts message on an in-memory queue, flush() blocks until queue is empty or for at most 10s
 
         if($result !== RD_KAFKA_RESP_ERR_NO_ERROR) {
-            throw new RuntimeException('Flush did not finish: ' . rd_kafka_err2str($result));
+            throw new KafkaPublishException('Flush did not finish: ' . rd_kafka_err2str($result), $result, false);
         }
 
         if($this->failed) {
             $m = $this->failed[0];
-            throw new RuntimeException("Delivery failed for key '{$m->key}': {$m->errstr()}", $m->err);
+            throw new KafkaPublishException("Delivery failed for key '{$m->key}': {$m->errstr()}", $m->err, in_array($m->err, self::PERMANENT_ERRORS));
         }
     }
 }

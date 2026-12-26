@@ -1,5 +1,5 @@
 x-app: &app
-  image: drop-app:1.0.0
+  image: drop-portfolio-app:dev
   environment:
     APP_NAME: Drop
     APP_ENV: local

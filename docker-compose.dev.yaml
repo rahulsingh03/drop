@@ -18,7 +18,7 @@ services:
 
   consumer:
     volumes:
-     - ./backend:/app
+      - ./backend:/app
   relay:
     volumes:
       - ./backend:/app

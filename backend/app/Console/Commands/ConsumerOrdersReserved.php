@@ -6,6 +6,8 @@ use RdKafka\Conf;
 use RuntimeException;
 use RdKafka\KafkaConsumer;
 use Illuminate\Console\Command;
+use App\Domain\Orders\OrderOutcome;
+use App\Domain\Orders\Actions\CreateOrder;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Attributes\Description;
 
@@ -18,7 +20,7 @@ class ConsumerOrdersReserved extends Command
     /**
      * Execute the console command.
      */
-    public function handle(): void
+    public function handle(CreateOrder $createOrder): void
     {
         $this->trap([SIGTERM, SIGINT], function (){
             $this->running = false;
@@ -38,9 +40,15 @@ class ConsumerOrdersReserved extends Command
 
             switch($message->err){
                 case RD_KAFKA_RESP_ERR_NO_ERROR:
-                    $this->info("partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
-                    $consumer->commit($message);
-                    // Process message
+                    $outcome = $this->processWithRetry($message, $createOrder);
+
+                    if($outcome === OrderOutcome::OversellPrevented){
+                        $this->error("Oversell prevented for order: {$message->key}");
+                    }
+
+                    $consumer->commit($message); 
+                    $this->info("outcome: {$outcome->value}, partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
+
                     break;
                 case RD_KAFKA_RESP_ERR__PARTITION_EOF:
                 case RD_KAFKA_RESP_ERR__TIMED_OUT:
@@ -53,5 +61,22 @@ class ConsumerOrdersReserved extends Command
 
         $consumer->close();
         $this->info('Consumer stopped cleanly.');
+    }
+
+    private function processWithRetry(\RdKafka\Message $message, CreateOrder $createOrder) {
+        $event = json_decode($message->payload, true, 512, JSON_THROW_ON_ERROR);
+
+        for($attempt = 1; $attempt < 4; $attempt++){
+            try{
+                return $createOrder($event);
+            } catch (\Throwable $e){
+                $this->warn("Attempt {$attempt} failed for {$message->key}: {$e->getMessage()}");
+                
+                if($attempt === 3){
+                    throw $e;
+                }
+                sleep(2 ** ($attempt - 1));
+            }
+        }
     }
 }

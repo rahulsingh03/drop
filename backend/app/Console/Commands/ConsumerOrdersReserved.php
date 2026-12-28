@@ -5,22 +5,30 @@ namespace App\Console\Commands;
 use RdKafka\Conf;
 use RuntimeException;
 use RdKafka\KafkaConsumer;
+use Illuminate\Support\Str;
 use Illuminate\Console\Command;
 use App\Domain\Orders\OrderOutcome;
+use App\Domain\Orders\PoisonMessage;
+use Illuminate\Database\QueryException;
 use App\Domain\Orders\Actions\CreateOrder;
+use App\Infrastructure\Kafka\KafkaProducer;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Attributes\Description;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 
 #[Signature('kafka:consumer-orders-reserved')]
-#[Description('Handle the consumer offset commits for orders')]
+#[Description('Create orders from the reservation message')]
 class ConsumerOrdersReserved extends Command
 {
 
     private bool $running = true;
+
+    private const int MAX_RETRIES = 3;
+    
     /**
      * Execute the console command.
      */
-    public function handle(CreateOrder $createOrder): void
+    public function handle(CreateOrder $createOrder, KafkaProducer $producer): void
     {
         $this->trap([SIGTERM, SIGINT], function (){
             $this->running = false;
@@ -40,14 +48,22 @@ class ConsumerOrdersReserved extends Command
 
             switch($message->err){
                 case RD_KAFKA_RESP_ERR_NO_ERROR:
-                    $outcome = $this->processWithRetry($message, $createOrder);
+                    try{
+                        $event   = $this->parse($message);
+                        $outcome = $this->processWithRetry($message, $event, $createOrder);
+                        
+                        $this->info("Order created for reservation: {$message->key}");
 
-                    if($outcome === OrderOutcome::OversellPrevented){
-                        $this->error("Oversell prevented for order: {$message->key}");
+                        if($outcome === OrderOutcome::OversellPrevented){
+                            $this->info("Oversell prevented partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
+                            $this->deadLetter($producer, $message, 'oversell_prevented', 'Oversell prevented');
+                        }
+                    } catch (PoisonMessage $e){
+                        $this->info("Poison message partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
+                        $this->deadLetter($producer, $message, $e->reason, $e->getMessage());
                     }
 
-                    $consumer->commit($message); 
-                    $this->info("outcome: {$outcome->value}, partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
+                    $consumer->commit($message);
 
                     break;
                 case RD_KAFKA_RESP_ERR__PARTITION_EOF:
@@ -63,20 +79,71 @@ class ConsumerOrdersReserved extends Command
         $this->info('Consumer stopped cleanly.');
     }
 
-    private function processWithRetry(\RdKafka\Message $message, CreateOrder $createOrder) {
-        $event = json_decode($message->payload, true, 512, JSON_THROW_ON_ERROR);
-
-        for($attempt = 1; $attempt < 4; $attempt++){
+    private function processWithRetry(\RdKafka\Message $message, array $event,  CreateOrder $createOrder) : OrderOutcome{
+        for($attempt = 1; ; $attempt++){
             try{
                 return $createOrder($event);
-            } catch (\Throwable $e){
+            } catch (ModelNotFoundException $e) {
+                throw new PoisonMessage('drop_not_found', $e->getMessage(), previous: $e);
+            } catch (QueryException $e) {
+                if (($e->errorInfo[1] ?? null) === 1452) {
+                    throw new PoisonMessage('foreign_key', $e->getMessage(), previous: $e);
+                }
+                // Log the retry attempt
                 $this->warn("Attempt {$attempt} failed for {$message->key}: {$e->getMessage()}");
-                
-                if($attempt === 3){
+
+                if($attempt === self::MAX_RETRIES){
                     throw $e;
                 }
                 sleep(2 ** ($attempt - 1));
             }
         }
+    }
+
+    private function parse(\RdKafka\Message $message): array {
+        try{Z
+            $event = json_decode((string) $message->payload, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e){
+            throw new PoisonMessage('invalid_json', $e->getMessage(), previous: $e);
+        }
+
+        if(!is_array($event)){
+            throw new PoisonMessage('invalid_event', 'Payload is not a JSON object');
+        }
+
+        foreach(['reservation_id', 'user_id', 'drop_id', 'expires_at'] as $field){
+            if(!isset($event[$field]) || !is_string($event[$field])){
+                throw new PoisonMessage('invalid_event', "Missing or non-string {$field}");
+            }
+        }
+
+        if(!Str::isUuid($event['reservation_id'])){
+            throw new PoisonMessage('invalid_event', 'reservation_id is not a UUID');
+        }
+
+        foreach(['user_id', 'drop_id', 'expires_at'] as $field){
+            if(!ctype_digit($event[$field])){
+                throw new PoisonMessage('invalid_event', "{$field} is not a positive integer");
+            }
+        }
+
+        return $event;
+    }
+
+    private function deadLetter(KafkaProducer $producer, \RdKafka\Message $message, string $reason, string $error): void{
+        $producer->publish(
+            config('kafka.topics.orders_reserved_dlq'),
+            'dlq',
+            [
+                'source'     => 'order-worker',
+                'reason'     => $reason,
+                'error'      => $error,
+                'topic'      => $message->topic_name,
+                'partition'  => $message->partition,
+                'offset'     => $message->offset,      // with partition, enough to find the original in Kafka
+                'failed_at'  => time(),
+                'payload'    => mb_check_encoding($message->payload, 'UTF-8') ? $message->payload : null,
+            ]
+        );
     }
 }

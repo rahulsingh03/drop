@@ -48,21 +48,22 @@ class ConsumerOrdersReserved extends Command
 
             switch($message->err){
                 case RD_KAFKA_RESP_ERR_NO_ERROR:
+                    $result = '';
                     try{
                         $event   = $this->parse($message);
                         $outcome = $this->processWithRetry($message, $event, $createOrder);
-                        
-                        $this->info("Order created for reservation: {$message->key}");
-
+                        $result = $outcome->value;
                         if($outcome === OrderOutcome::OversellPrevented){
                             $this->info("Oversell prevented partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
                             $this->deadLetter($producer, $message, 'oversell_prevented', 'Oversell prevented');
                         }
                     } catch (PoisonMessage $e){
-                        $this->info("Poison message partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload}");
+                        $this->info("Poison message partition: {$message->partition} offset: {$message->offset} key: {$message->key} value: {$message->payload} reason: {$e->reason}");
                         $this->deadLetter($producer, $message, $e->reason, $e->getMessage());
+                        $result = "dead-lettered {$e->reason}";
                     }
 
+                    $this->info("{$result} {$message->key}");
                     $consumer->commit($message);
 
                     break;
@@ -80,6 +81,9 @@ class ConsumerOrdersReserved extends Command
     }
 
     private function processWithRetry(\RdKafka\Message $message, array $event,  CreateOrder $createOrder) : OrderOutcome{
+        // Only QueryException is retried (connection lost, deadlock, lock wait timeout).
+        // Any other error escapes on purpose: no commit, the worker crashes, Docker restarts it,
+        // and the message is redelivered from the last committed offset.
         for($attempt = 1; ; $attempt++){
             try{
                 return $createOrder($event);
@@ -101,7 +105,7 @@ class ConsumerOrdersReserved extends Command
     }
 
     private function parse(\RdKafka\Message $message): array {
-        try{Z
+        try{
             $event = json_decode((string) $message->payload, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e){
             throw new PoisonMessage('invalid_json', $e->getMessage(), previous: $e);
@@ -133,7 +137,7 @@ class ConsumerOrdersReserved extends Command
     private function deadLetter(KafkaProducer $producer, \RdKafka\Message $message, string $reason, string $error): void{
         $producer->publish(
             config('kafka.topics.orders_reserved_dlq'),
-            'dlq',
+            $message->key ?? "p{$message->partition}@{$message->offset}", // reservation_id, so the DLQ can be searched by it
             [
                 'source'     => 'order-worker',
                 'reason'     => $reason,

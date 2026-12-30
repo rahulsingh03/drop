@@ -9,8 +9,8 @@ use Illuminate\Support\Facades\Redis;
 
 final class WarmUpStock {
 
-    public function __invoke(Drop $drop): WarmUpOutcome{
-        if (in_array($drop->status, [DropStatus::Ended, DropStatus::Live], true)) {
+    public function __invoke(Drop $drop): WarmUpOutcome {
+        if ( ($drop->status !== DropStatus::Scheduled) || !($drop->starts_at?->isFuture() ?? false) ) {
             throw new \DomainException("Drop {$drop->id} is {$drop->status->value}; refusing to warm up");
         }
 

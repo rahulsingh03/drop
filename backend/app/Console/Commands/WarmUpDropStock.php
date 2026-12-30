@@ -4,23 +4,35 @@ namespace App\Console\Commands;
 
 use App\Domain\Drops\Drop;
 use Illuminate\Console\Command;
+use App\Domain\Drops\DropStatus;
 use Illuminate\Support\Facades\Redis;
 use App\Domain\Drops\Actions\WarmUpStock;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Attributes\Description;
 
-#[Signature('drop:warm-up {drop}')]
+#[Signature('drop:warm-up {drop?}')]
 #[Description('Warms up drop stocks to corresponding cache key')]
 class WarmUpDropStock extends Command
 {
     public function handle()
     {
         try{
-            $drop = Drop::findOrFail($this->argument('drop'));
-            $result = app(WarmUpStock::class)($drop);
-            $units = Redis::get("drop:{{$drop->id}}:stock");
+            $assignedDrop = $this->argument('drop');
 
-            $this->info("{$result->value} up drop {$drop->id} with {$units} units");
+            if(isset($assignedDrop)){
+                $drops = collect([Drop::findOrFail($this->argument('drop'))]);
+            } else {
+                $drops = Drop::where('status', DropStatus::Scheduled)
+                    ->whereBetween('starts_at',[now(), now()->addMinutes(10)])
+                    ->get();
+            }
+
+            foreach($drops as $drop) {
+                $result = app(WarmUpStock::class)($drop);
+                $units = Redis::get("drop:{{$drop->id}}:stock");
+
+                $this->info("{$result->value} drop {$drop->id}: {$units} units");
+            }
 
             return self::SUCCESS;
         } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {

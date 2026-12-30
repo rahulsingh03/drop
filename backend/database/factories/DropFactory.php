@@ -25,6 +25,7 @@ class DropFactory extends Factory
             'total_stock' => 500,
             'status' => DropStatus::Live,
             'starts_at' => now(),
+            'ends_at' => now()->addDays(2),
             'per_user_limit' => 1,
             'reservation_ttl_seconds' => 300,
         ];

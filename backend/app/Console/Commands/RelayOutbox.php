@@ -3,13 +3,15 @@
 namespace App\Console\Commands;
 
 use Illuminate\Console\Command;
+use App\Domain\Drops\Drop;
+use App\Domain\Drops\DropStatus;
 use Illuminate\Support\Facades\Redis;
 use App\Infrastructure\Kafka\KafkaProducer;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Attributes\Description;
 use App\Infrastructure\Kafka\KafkaPublishException;
 
-#[Signature('outbox:relay {drop}')]
+#[Signature('outbox:relay')]
 #[Description('This command act as a relay that reads Redis Outbox and send message to publish message to Kafka')]
 class RelayOutbox extends Command
 {
@@ -18,21 +20,27 @@ class RelayOutbox extends Command
 
     public function handle()
     {
-        $stream = "drop:{{$this->argument('drop')}}:outbox";
-        // => '0' reads from beginning of the stream
-        // 'relay' => consumer group's name
-        Redis::xgroup('CREATE', $stream, 'relay', '0', true);
     
         $this->trap([SIGTERM,SIGINT], function () {
             $this->running = false;
         });
 
-        $readFrom       = '0';  // '0' or any specific ID means entries already delivered to relay's consumer but not yet ACKed.
+        $refreshAt      = 0;
+        $refreshTime    = 30; //s
+        $streams        = [];
         $topic          = config('kafka.topics.orders_reserved');
+
         $this->producer = app(KafkaProducer::class);
 
         while ($this->running) {
-            $batch = Redis::xreadgroup('relay', 'relay-1', [$stream => $readFrom], 100, 1000);
+            if(time() > $refreshAt){
+                $streams = $this->refreshStreams($streams);
+                $refreshAt = time() + $refreshTime;
+            }
+
+            if(!$streams) { sleep(1); continue; } //nothing open: XREADGROUP needs >=1 stream
+
+            $batch = Redis::xreadgroup('relay', 'relay-1', $streams, 100, 1000);
 
             if($batch === false){
                 $error = Redis::client()->getLastError();
@@ -40,63 +48,64 @@ class RelayOutbox extends Command
 
                 if(str_starts_with((string) $error, 'NOGROUP')){
                     $this->warn('Consumer group missing, recreating it');
-                    Redis::xgroup('CREATE', $stream, 'relay', '0', true);
+                    $refreshAt = 0;
                     continue;
                 }
 
                 throw new \RuntimeException("XREADGROUP failed: {$error}");   //anything else: crash loudly
             }
 
-            $entries = $batch ? reset($batch) : [];
-
-            if( !$entries ) {
-                $readFrom = '>'; // '>' reads undelivered messages
-                continue;
-            }
-            
-            $published    = [];
-            $deadLettered = [];
-
             // Process entries
-            foreach ($entries as $id => $fields) {
-                try{
-                    if( !isset($fields['reservation_id']) ) {
-                        if($this->tryDeadLetter($stream, $id, $fields, 'Missing reservation id', 0)){
-                            $deadLettered[] = $id;
-                            continue;
-                        }
-                        break;
-                    }
+            foreach ($batch ?: [] as $streamName => $entries) {
+                $published    = [];
+                $deadLettered = [];
 
-                    $this->producer->publish($topic, $fields['reservation_id'], $fields);
-                    $published[] = $id;
-                } 
-                catch (KafkaPublishException $th){
-                    if($th->permanent){
-                        try{
-                            $unencodable = $th->getPrevious() instanceof \JsonException;
-                            $this->deadLetter($stream, $id, $fields, $th->getMessage(), $th->getCode(), $unencodable);
-                            $deadLettered[] = $id;
-                            continue;
-                        }
-                        catch (KafkaPublishException $dlqTh){
-                            $this->error("DLQ failed for {$id}: (cause: {$th->getMessage()}) {$dlqTh->getMessage()}");
+                $stream = substr($streamName, strlen(config('database.redis.options.prefix')));
+
+                if(!$entries) { 
+                    $streams[$stream] = '>';
+                    continue; 
+                }
+
+                foreach ($entries as $id => $fields) {
+                    try{
+                        if( !isset($fields['reservation_id']) ) {
+                            if($this->tryDeadLetter($stream, $id, $fields, 'Missing reservation id', 0)){
+                                $deadLettered[] = $id;
+                                continue;
+                            }
                             break;
                         }
-                    }
-                    
-                    $this->error("Publish failed for {$id}: {$th->getMessage()}");
-                    break;                            
+
+                        $this->producer->publish($topic, $fields['reservation_id'], $fields);
+                        $published[] = $id;
+                    } 
+                    catch (KafkaPublishException $th){
+                        if($th->permanent){
+                            try{
+                                $unencodable = $th->getPrevious() instanceof \JsonException;
+                                $this->deadLetter($stream, $id, $fields, $th->getMessage(), $th->getCode(), $unencodable);
+                                $deadLettered[] = $id;
+                                continue;
+                            }
+                            catch (KafkaPublishException $dlqTh){
+                                $this->error("DLQ failed for {$id}: (cause: {$th->getMessage()}) {$dlqTh->getMessage()}");
+                                break;
+                            }
+                        }
+                        
+                        $this->error("Publish failed for {$id}: {$th->getMessage()}");
+                        break;  
+                    } 
                 }
-            }
+                // Acknowledge the message
+                $done = [...$published, ...$deadLettered];
+                if($done){  Redis::xack($stream, 'relay', $done); }
 
-            // Acknowledge the message
-            $done = [...$published, ...$deadLettered];
-            if($done){  Redis::xack($stream, 'relay', $done); }
-
-            if(count($published) + count($deadLettered) < count($entries)){
-                $readFrom = '0';                        //retry with un-acked entries next round
-                sleep(1);
+                if(count($published) + count($deadLettered) < count($entries)){
+                    $streams[$stream] = '0'; //retry with un-acked entries next round
+                    sleep(1);
+                }
             }
         }
 
@@ -135,5 +144,30 @@ class RelayOutbox extends Command
         );
 
         $this->warn("Dead-lettered {$outboxId}: {$reason}");
+    }
+
+    private function refreshStreams(array $current): array{
+        // => '0' reads from beginning of the stream
+        // 'relay' => consumer group's name
+        $drops = Drop::whereIn('status', [DropStatus::Live, DropStatus::Scheduled])
+                ->where('starts_at', '<=', now())
+                ->where(function($query) {
+                    $query->whereNull('ends_at')
+                        ->orWhere('ends_at', '>=', now()->subDay());
+                })
+                ->get();
+
+        $streams = [];
+
+        foreach($drops as $drop){
+            $stream           = "drop:{{$drop->id}}:outbox";
+            $streams[$stream] = $current[$stream] ?? '0';
+
+            Redis::xgroup('CREATE', $stream, 'relay', '0', true);
+            Redis::client()->clearLastError();
+
+        }
+
+        return $streams;
     }
 }

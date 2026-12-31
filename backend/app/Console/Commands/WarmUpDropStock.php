@@ -20,7 +20,7 @@ class WarmUpDropStock extends Command
             $assignedDrop = $this->argument('drop');
 
             if(isset($assignedDrop)){
-                $drops = collect([Drop::findOrFail($this->argument('drop'))]);
+                $drops = collect([Drop::findOrFail($assignedDrop)]);
             } else {
                 $drops = Drop::where('status', DropStatus::Scheduled)
                     ->whereBetween('starts_at',[now(), now()->addMinutes(10)])
